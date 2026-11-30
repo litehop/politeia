@@ -79,7 +79,7 @@ impl World {
         TlsAcceptor::from(Arc::new(cfg))
     }
 
-    fn write_files(&self, dir: &Path) {
+    pub(crate) fn write_files(&self, dir: &Path) {
         replace(dir, "ca.pem", &self.ca_pem);
         replace(dir, "client.pem", &self.client_cert_pem);
         replace(dir, "client.key", &self.client_key_pem);
@@ -169,7 +169,7 @@ pub(crate) fn tmp_dir(tag: &str) -> PathBuf {
     d
 }
 
-fn file_kubeconfig(dir: &Path, port: u16) -> String {
+pub(crate) fn file_kubeconfig(dir: &Path, port: u16) -> String {
     let kc = dir.join("kubeconfig");
     std::fs::write(
         &kc,

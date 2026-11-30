@@ -1,8 +1,9 @@
-use super::reload_tests::{data_kubeconfig, tmp_dir, world, World};
+use super::reload_tests::{data_kubeconfig, file_kubeconfig, tmp_dir, world, World};
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -24,16 +25,24 @@ struct Counts {
 }
 
 async fn serve(w: &World, mode: Mode) -> (u16, Arc<Counts>) {
+    serve_with(Arc::new(std::sync::Mutex::new(w.acceptor())), mode).await
+}
+
+/// Like [`serve`], but the TLS identity is read from `acceptor` at each accept
+/// so a test can rotate the server while pooled connections stay open.
+async fn serve_with(
+    acceptor: Arc<std::sync::Mutex<TlsAcceptor>>,
+    mode: Mode,
+) -> (u16, Arc<Counts>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let acceptor = w.acceptor();
     let counts = Arc::new(Counts::default());
     let c = counts.clone();
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             c.accepts.fetch_add(1, Ordering::SeqCst);
-            let (acceptor, c) = (acceptor.clone(), c.clone());
+            let (acceptor, c) = (acceptor.lock().unwrap().clone(), c.clone());
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
@@ -188,4 +197,46 @@ async fn watch_connect_to_stalled_peer_times_out_at_connect_timeout() {
     .expect("watch connect must fail at the connect timeout, not the 30s request budget");
     let msg = format!("{:#}", r.unwrap_err());
     assert!(msg.contains("timed out"), "got: {msg}");
+}
+
+/// After a CA + client-cert rotation a pooled connection still carries the
+/// old session, so a client that reused it would keep talking under revoked
+/// material until the server dropped it. The next request must handshake
+/// afresh with the reloaded files.
+#[tokio::test]
+async fn rotation_on_disk_drops_pooled_connection_and_reconnects_with_new_material() {
+    let (a, b) = (world("pool-a"), world("pool-b"));
+    let dir = tmp_dir("pool-rotate");
+    a.write_files(&dir);
+    let acceptor = Arc::new(std::sync::Mutex::new(a.acceptor()));
+    let (port, counts) = serve_with(acceptor.clone(), Mode::KeepAlive).await;
+    let reload = Duration::from_millis(50);
+    let client = kubeconfig_client_with_reload(&file_kubeconfig(&dir, port), Some(reload)).unwrap();
+
+    get(&client).await.unwrap();
+    get(&client).await.unwrap();
+    assert_eq!(
+        counts.accepts.load(Ordering::SeqCst),
+        1,
+        "precondition: the pool is in use before rotation"
+    );
+
+    *acceptor.lock().unwrap() = b.acceptor();
+    b.write_files(&dir);
+    tokio::time::sleep(reload * 3).await;
+
+    get(&client)
+        .await
+        .expect("request after rotation must use the new CA and client cert");
+    assert_eq!(
+        counts.accepts.load(Ordering::SeqCst),
+        2,
+        "the pooled connection from the old generation must not be reused"
+    );
+    get(&client).await.unwrap();
+    assert_eq!(
+        counts.accepts.load(Ordering::SeqCst),
+        2,
+        "the new-generation connection is pooled again"
+    );
 }
