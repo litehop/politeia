@@ -11,15 +11,15 @@ const FAST: Duration = Duration::from_millis(50);
 
 /// A complete PKI generation: one CA that signs the server leaf (for
 /// 127.0.0.1) and the client leaf.
-struct World {
-    ca_pem: String,
-    server_cert: CertificateDer<'static>,
-    server_key: PrivateKeyDer<'static>,
-    client_cert_pem: String,
-    client_key_pem: String,
+pub(crate) struct World {
+    pub(crate) ca_pem: String,
+    pub(crate) server_cert: CertificateDer<'static>,
+    pub(crate) server_key: PrivateKeyDer<'static>,
+    pub(crate) client_cert_pem: String,
+    pub(crate) client_key_pem: String,
 }
 
-fn world(name: &str) -> World {
+pub(crate) fn world(name: &str) -> World {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::default();
@@ -53,7 +53,7 @@ fn world(name: &str) -> World {
 impl World {
     /// Server config that presents this world's server cert and demands a
     /// client cert signed by this world's CA.
-    fn acceptor(&self) -> TlsAcceptor {
+    pub(crate) fn acceptor(&self) -> TlsAcceptor {
         let provider = Arc::new(rustls_post_quantum::provider());
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -158,7 +158,7 @@ impl Server {
     }
 }
 
-fn tmp_dir(tag: &str) -> PathBuf {
+pub(crate) fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "politeia-reload-{tag}-{}-{:?}",
         std::process::id(),
@@ -183,7 +183,7 @@ fn file_kubeconfig(dir: &Path, port: u16) -> String {
     kc.to_str().unwrap().to_owned()
 }
 
-fn data_kubeconfig(dir: &Path, port: u16, w: &World) -> String {
+pub(crate) fn data_kubeconfig(dir: &Path, port: u16, w: &World) -> String {
     let b64 = base64::engine::general_purpose::STANDARD;
     let kc = dir.join("kubeconfig-data");
     std::fs::write(
