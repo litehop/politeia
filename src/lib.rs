@@ -393,11 +393,11 @@ pub fn kubeconfig_client_with_reload(
         cert: source("client-certificate-data:", "client-certificate:")?,
         key: source("client-key-data:", "client-key:")?,
     };
-    Ok(HyperApiClient {
+    Ok(HyperApiClient::new(
         server,
-        connector: SwapConnector::from_sources(sources, reload)?,
-        bearer: None,
-    })
+        SwapConnector::from_sources(sources, reload)?,
+        None,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -548,11 +548,11 @@ pub fn in_cluster_client_from(
         .with_context(|| format!("parse CA PEM {}", ca_path.display()))?;
     let connector =
         build_ca_only_tls_connector(&cas).with_context(|| format!("CA {}", ca_path.display()))?;
-    Ok(HyperApiClient {
+    Ok(HyperApiClient::new(
         server,
-        connector: connector.into(),
-        bearer: Some(BearerSource::File(TokenFile::new(token_path)?)),
-    })
+        connector.into(),
+        Some(BearerSource::File(TokenFile::new(token_path)?)),
+    ))
 }
 
 /// [`in_cluster_client_from`] using the standard pod environment variables and
@@ -579,7 +579,9 @@ pub fn in_cluster_client() -> anyhow::Result<HyperApiClient> {
 
 /// A minimal HTTP/1.1 mTLS API client backed by hyper.
 ///
-/// Opens a fresh TLS connection per request (scaffold; reuse is a later opt).
+/// Non-watch requests reuse keep-alive connections, so DNS resolution, the TCP
+/// connect and the TLS handshake happen once per connection, not per request.
+/// Each watch opens and owns its own connection.
 pub struct HyperApiClient {
     /// Base URL of the API server, e.g. "https://127.0.0.1:6443".
     pub server: String,
@@ -588,6 +590,31 @@ pub struct HyperApiClient {
     pub connector: SwapConnector,
     /// Optional bearer token added as `Authorization: Bearer <token>`.
     pub bearer: Option<BearerSource>,
+    idle: std::sync::Mutex<Vec<Conn>>,
+    connect_timeout: std::time::Duration,
+}
+
+/// An established HTTP/1.1 connection and the connector generation it was
+/// made with.
+struct Conn {
+    sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    generation: u64,
+}
+
+/// Idle keep-alive connections retained per client. Each holds TLS buffers, so
+/// the cap is small; a burst beyond it just closes the surplus.
+const MAX_IDLE_CONNS: usize = 4;
+
+/// Budget for TCP connect plus TLS handshake of one new connection. Shorter
+/// than [`REQUEST_TIMEOUT`] so a blackholed peer fails before the whole-call
+/// deadline and leaves the caller's retry loop room to act.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
+    )
 }
 
 /// Total budget for a non-watch request/response cycle (connect through body
@@ -631,6 +658,64 @@ fn tls_server_name(host: &str) -> anyhow::Result<rustls::pki_types::ServerName<'
 }
 
 impl HyperApiClient {
+    pub fn new(server: String, connector: SwapConnector, bearer: Option<BearerSource>) -> Self {
+        Self {
+            server,
+            connector,
+            bearer,
+            idle: std::sync::Mutex::new(Vec::new()),
+            connect_timeout: CONNECT_TIMEOUT,
+        }
+    }
+
+    /// Open a new HTTP/1.1 connection (resolve, TCP connect, TLS handshake),
+    /// bounded by the connect timeout.
+    async fn open(&self, host: &str, addr: &str) -> anyhow::Result<Conn> {
+        let connect = async {
+            let (io, generation) = self.connect(host, addr).await?;
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .context("HTTP/1.1 handshake")?;
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    error!("HTTP connection error: {e}");
+                }
+            });
+            anyhow::Ok(Conn { sender, generation })
+        };
+        tokio::time::timeout(self.connect_timeout, connect)
+            .await
+            .with_context(|| {
+                format!(
+                    "connect to {addr} timed out after {:?}",
+                    self.connect_timeout
+                )
+            })?
+    }
+
+    /// Pop a live idle connection made with the current TLS material; stale
+    /// ones are dropped (closing them).
+    fn take_idle(&self) -> Option<Conn> {
+        let generation = self.connector.generation();
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(c) = idle.pop() {
+            if !c.sender.is_closed() && c.generation == generation {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn put_idle(&self, conn: Conn) {
+        if conn.sender.is_closed() {
+            return;
+        }
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < MAX_IDLE_CONNS {
+            idle.push(conn);
+        }
+    }
+
     /// Current `Authorization` header value, if a bearer source is set.
     fn authorization(&self) -> Option<String> {
         self.bearer
@@ -712,54 +797,68 @@ impl HyperApiClient {
         request_timeout: std::time::Duration,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
         let call = async move {
+            use http_body_util::BodyExt;
             let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
-            let (io, _) = self.connect(&host, &addr).await?;
-
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .context("HTTP/1.1 handshake")?;
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    error!("HTTP connection error: {e}");
-                }
-            });
-
             let body_bytes = body
                 .as_deref()
                 .map(|s| bytes::Bytes::from(s.to_owned()))
                 .unwrap_or_default();
 
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(path)
-                .header("Host", &host)
-                .header("Accept", "application/json");
-            if body.is_some() {
-                builder = builder
-                    .header("Content-Type", content_type)
-                    .header("Content-Length", body_bytes.len().to_string());
-            }
-            if let Some(h) = self.authorization() {
-                builder = builder.header("Authorization", h);
-            }
-            let req = builder
-                .body(http_body_util::Full::new(body_bytes))
-                .context("build request")?;
+            let mut reused = self.take_idle();
+            loop {
+                let from_pool = reused.is_some();
+                let mut conn = match reused.take() {
+                    Some(c) => c,
+                    None => self.open(&host, &addr).await?,
+                };
 
-            use http_body_util::BodyExt;
-            let resp: hyper::Response<hyper::body::Incoming> =
-                sender.send_request(req).await.context("send request")?;
-            let status = resp.status();
-            let text = String::from_utf8_lossy(
-                &resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .context("read body")?
-                    .to_bytes(),
-            )
-            .into_owned();
-            anyhow::Ok((status, text))
+                let mut builder = Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header("Host", &host)
+                    .header("Accept", "application/json");
+                if body.is_some() {
+                    builder = builder
+                        .header("Content-Type", content_type)
+                        .header("Content-Length", body_bytes.len().to_string());
+                }
+                if let Some(h) = self.authorization() {
+                    builder = builder.header("Authorization", h);
+                }
+                let req = builder
+                    .body(http_body_util::Full::new(body_bytes.clone()))
+                    .context("build request")?;
+
+                // A pooled connection can have been closed by the server since
+                // it was parked. If it never took the request (`ready` fails or
+                // the send is cancelled) any method may go again on a fresh
+                // connection; if it died mid-flight only an idempotent one may.
+                if let Err(e) = conn.sender.ready().await {
+                    if from_pool {
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(e).context("connection not ready"));
+                }
+                let resp = match conn.sender.send_request(req).await {
+                    Ok(r) => r,
+                    Err(e) if from_pool && (e.is_canceled() || is_idempotent(&method)) => {
+                        continue;
+                    }
+                    Err(e) => return Err(anyhow::Error::new(e).context("send request")),
+                };
+                let status = resp.status();
+                let text = String::from_utf8_lossy(
+                    &resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .context("read body")?
+                        .to_bytes(),
+                )
+                .into_owned();
+                self.put_idle(conn);
+                return anyhow::Ok((status, text));
+            }
         };
 
         tokio::time::timeout(request_timeout, call)
@@ -783,16 +882,10 @@ impl HyperApiClient {
         // indefinitely, guarded instead by the per-frame idle timeout.
         let setup = async move {
             let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
-            let (io, generation) = self.connect(&host, &addr).await?;
-
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .context("HTTP/1.1 handshake")?;
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    error!("watch connection error: {e}");
-                }
-            });
+            let Conn {
+                mut sender,
+                generation,
+            } = self.open(&host, &addr).await?;
 
             let mut builder = Request::builder()
                 .method(Method::GET)
@@ -803,7 +896,7 @@ impl HyperApiClient {
                 builder = builder.header("Authorization", h);
             }
             let req = builder
-                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
                 .context("build watch request")?;
 
             let resp: hyper::Response<hyper::body::Incoming> = sender
@@ -914,6 +1007,9 @@ pub fn drain_watch_buffer(buf: &mut String, handler: &mut impl FnMut(Value)) {
 
 #[cfg(test)]
 mod reload_tests;
+
+#[cfg(test)]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1342,11 +1438,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         // Port 19999 is almost certainly not listening — TCP connect must fail.
-        let client = HyperApiClient {
-            server: "https://127.0.0.1:19999".to_owned(),
-            connector: connector.into(),
-            bearer: None,
-        };
+        let client =
+            HyperApiClient::new("https://127.0.0.1:19999".to_owned(), connector.into(), None);
         let result = client
             .request(hyper::Method::GET, "/api/v1/nodes", None)
             .await;
@@ -1396,11 +1489,8 @@ mod tests {
             drop(stream);
         });
 
-        let client = HyperApiClient {
-            server: format!("https://127.0.0.1:{port}"),
-            connector: connector.into(),
-            bearer: None,
-        };
+        let client =
+            HyperApiClient::new(format!("https://127.0.0.1:{port}"), connector.into(), None);
 
         let request_timeout = std::time::Duration::from_millis(100);
         let result = tokio::time::timeout(
@@ -1559,11 +1649,8 @@ mod tests {
             TlsConnector::from(Arc::new(config))
         };
 
-        let client = HyperApiClient {
-            server: format!("https://127.0.0.1:{port}"),
-            connector: connector.into(),
-            bearer: None,
-        };
+        let client =
+            HyperApiClient::new(format!("https://127.0.0.1:{port}"), connector.into(), None);
 
         // ---- Run watch_stream and collect events ----
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -1771,11 +1858,11 @@ mod tests {
         let client_cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let client = HyperApiClient {
-            server: format!("https://[::1]:{port}"),
-            connector: TlsConnector::from(Arc::new(client_cfg)).into(),
-            bearer: None,
-        };
+        let client = HyperApiClient::new(
+            format!("https://[::1]:{port}"),
+            TlsConnector::from(Arc::new(client_cfg)).into(),
+            None,
+        );
         let (host, _, addr) = HyperApiClient::parse_addr(&client.server, "/").unwrap();
         client
             .connect(&host, &addr)
@@ -1797,11 +1884,11 @@ mod tests {
         let connector = build_tls_connector(&creds).expect("connector must build");
         let _ = std::fs::remove_file(&path);
 
-        let client = HyperApiClient {
-            server: "https://127.0.0.1:6443".to_owned(),
-            connector: connector.into(),
-            bearer: Some(BearerSource::Static("my-token".to_owned())),
-        };
+        let client = HyperApiClient::new(
+            "https://127.0.0.1:6443".to_owned(),
+            connector.into(),
+            Some(BearerSource::Static("my-token".to_owned())),
+        );
         assert_eq!(client.authorization().as_deref(), Some("Bearer my-token"));
         // bearer = None must also be constructable (scheduler's path today).
         // (We only check the field; construction is what matters for the compiler.)
@@ -1903,13 +1990,13 @@ mod tests {
         let ca = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let client = HyperApiClient {
-            server: "https://127.0.0.1:1".to_owned(),
-            connector: build_ca_only_tls_connector(&ca).unwrap().into(),
-            bearer: Some(BearerSource::File(
+        let client = HyperApiClient::new(
+            "https://127.0.0.1:1".to_owned(),
+            build_ca_only_tls_connector(&ca).unwrap().into(),
+            Some(BearerSource::File(
                 TokenFile::with_refresh(&path, std::time::Duration::ZERO).unwrap(),
             )),
-        };
+        );
         assert_eq!(client.authorization().as_deref(), Some("Bearer abc"));
         std::fs::write(&path, "def").unwrap();
         assert_eq!(client.authorization().as_deref(), Some("Bearer def"));
