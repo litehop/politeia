@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 /// Parsed credentials extracted from a kubeconfig file.
 pub struct ClientCreds {
@@ -678,7 +678,7 @@ impl HyperApiClient {
                 .context("HTTP/1.1 handshake")?;
             tokio::spawn(async move {
                 if let Err(e) = conn.await {
-                    error!("HTTP connection error: {e}");
+                    debug!("HTTP connection ended: {e}");
                 }
             });
             anyhow::Ok(Conn { sender, generation })
