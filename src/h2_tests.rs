@@ -23,11 +23,38 @@ struct Server {
     /// The next connection completes the TLS and h2 handshake and is then
     /// never read again, as a peer that vanished without closing the socket.
     stall_next: Arc<AtomicBool>,
+    /// The next connection speaks raw frames: it answers the first request
+    /// and sends GOAWAY(last-stream-id = 1, NO_ERROR) on the second, which
+    /// h2's own server cannot be made to do deterministically.
+    goaway_below_next: Arc<AtomicBool>,
+    /// Requests the raw GOAWAY connection received at or above stream 3.
+    goaway_below_hits: Arc<AtomicUsize>,
+    /// The raw connection answers the second request with a protocol
+    /// violation instead of GOAWAY, so the client fails the connection itself.
+    protocol_error: Arc<AtomicBool>,
+    /// The next N requests are reset with REFUSED_STREAM.
+    refuse: Arc<AtomicUsize>,
+    /// `/slow` answers once this is notified.
+    release: Arc<tokio::sync::Notify>,
+    /// Bump to send graceful GOAWAY and keep serving open streams.
+    drain: tokio::sync::watch::Sender<u64>,
     acceptor: Arc<Mutex<TlsAcceptor>>,
+}
+
+struct Shared {
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+    kill: tokio::sync::watch::Sender<u64>,
+    refuse: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl Server {
     async fn start(w: &World, max_streams: u32) -> Self {
+        Self::start_with(w, Some(max_streams)).await
+    }
+
+    /// `None` omits MAX_CONCURRENT_STREAMS from SETTINGS.
+    async fn start_with(w: &World, max_streams: Option<u32>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let s = Self {
@@ -36,13 +63,28 @@ impl Server {
             seen: Arc::default(),
             kill: tokio::sync::watch::channel(0).0,
             stall_next: Arc::default(),
+            goaway_below_next: Arc::default(),
+            goaway_below_hits: Arc::default(),
+            protocol_error: Arc::default(),
+            refuse: Arc::default(),
+            release: Arc::default(),
+            drain: tokio::sync::watch::channel(0).0,
             acceptor: Arc::new(Mutex::new(w.acceptor_alpn(&[b"h2"]))),
         };
-        let (accepts, seen, kill, stall, acceptor) = (
+        let shared = Arc::new(Shared {
+            seen: s.seen.clone(),
+            kill: s.kill.clone(),
+            refuse: s.refuse.clone(),
+            release: s.release.clone(),
+        });
+        let protocol_error = s.protocol_error.clone();
+        let (accepts, kill, drain, stall, goaway_below, hits, acceptor) = (
             s.accepts.clone(),
-            s.seen.clone(),
             s.kill.clone(),
+            s.drain.clone(),
             s.stall_next.clone(),
+            s.goaway_below_next.clone(),
+            s.goaway_below_hits.clone(),
             s.acceptor.clone(),
         );
         tokio::spawn(async move {
@@ -50,17 +92,24 @@ impl Server {
                 let (tcp, _) = listener.accept().await.unwrap();
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.lock().unwrap().clone();
-                let (seen, mut kill) = (seen.clone(), kill.subscribe());
+                let (shared, mut kill, mut drain) =
+                    (shared.clone(), kill.subscribe(), drain.subscribe());
                 let stall = stall.swap(false, Ordering::SeqCst);
+                let raw = goaway_below.swap(false, Ordering::SeqCst);
+                let hits = hits.clone();
+                let violate = protocol_error.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
                         return;
                     };
-                    let mut conn = h2::server::Builder::new()
-                        .max_concurrent_streams(max_streams)
-                        .handshake::<_, bytes::Bytes>(tls)
-                        .await
-                        .unwrap();
+                    if raw {
+                        return raw_goaway_below(tls, hits, violate).await;
+                    }
+                    let mut builder = h2::server::Builder::new();
+                    if let Some(n) = max_streams {
+                        builder.max_concurrent_streams(n);
+                    }
+                    let mut conn = builder.handshake::<_, bytes::Bytes>(tls).await.unwrap();
                     if stall {
                         return std::future::pending().await;
                     }
@@ -68,13 +117,14 @@ impl Server {
                         tokio::select! {
                             next = conn.accept() => {
                                 let Some(Ok((req, respond))) = next else { return };
-                                tokio::spawn(handle(req, respond, seen.clone()));
+                                tokio::spawn(handle(req, respond, shared.clone()));
                             }
                             _ = kill.changed() => {
                                 conn.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
                                 std::future::poll_fn(|cx| conn.poll_closed(cx)).await.ok();
                                 return;
                             }
+                            _ = drain.changed() => conn.graceful_shutdown(),
                         }
                     }
                 });
@@ -99,8 +149,16 @@ impl Server {
 async fn handle(
     req: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    seen: Arc<Mutex<Vec<(String, String)>>>,
+    shared: Arc<Shared>,
 ) {
+    if shared
+        .refuse
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        respond.send_reset(h2::Reason::REFUSED_STREAM);
+        return;
+    }
     let accept = req
         .headers()
         .get("accept")
@@ -108,9 +166,26 @@ async fn handle(
         .unwrap_or("")
         .to_owned();
     let path = req.uri().path_and_query().unwrap().to_string();
-    seen.lock().unwrap().push((path.clone(), accept.clone()));
+    shared
+        .seen
+        .lock()
+        .unwrap()
+        .push((format!("{} {path}", req.method()), accept.clone()));
     let ok = hyper::Response::builder().status(200).body(()).unwrap();
-    if path.contains("watch=true") {
+    if path.contains("/die") {
+        shared.kill.send_modify(|g| *g += 1);
+        std::future::pending::<()>().await;
+    } else if path.contains("/hang") {
+        std::future::pending::<()>().await;
+    } else if path.contains("/slow") {
+        shared.release.notified().await;
+        let mut send = respond.send_response(ok, false).unwrap();
+        send.send_data(bytes::Bytes::from("ok"), true).unwrap();
+    } else if path.contains("/big") {
+        let mut send = respond.send_response(ok, false).unwrap();
+        send.send_data(bytes::Bytes::from(vec![b'x'; 8 << 20]), true)
+            .unwrap();
+    } else if path.contains("watch=true") {
         let mut send = respond.send_response(ok, false).unwrap();
         let ev = if accept.contains("as=PartialObjectMetadata;") {
             META_EVENT
@@ -127,6 +202,53 @@ async fn handle(
         };
         let mut send = respond.send_response(ok, false).unwrap();
         send.send_data(bytes::Bytes::from(body), true).unwrap();
+    }
+}
+
+async fn raw_goaway_below<S>(mut io: S, hits: Arc<AtomicUsize>, violate: bool)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut f = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        f.extend([kind, flags]);
+        f.extend(stream.to_be_bytes());
+        f.extend(payload);
+        f
+    }
+    let mut preface = [0u8; 24];
+    io.read_exact(&mut preface).await.unwrap();
+    io.write_all(&frame(4, 0, 0, &[])).await.unwrap();
+    loop {
+        let mut head = [0u8; 9];
+        if io.read_exact(&mut head).await.is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let (kind, flags) = (head[3], head[4]);
+        let stream = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
+        let mut payload = vec![0u8; len];
+        io.read_exact(&mut payload).await.unwrap();
+        let reply = match (kind, flags & 1) {
+            (4, 0) => frame(4, 1, 0, &[]),
+            (6, 0) => frame(6, 1, 0, &payload),
+            (1, _) if stream == 1 => {
+                let mut r = frame(1, 4, 1, &[0x88]);
+                r.extend(frame(0, 1, 1, b"ok"));
+                r
+            }
+            (1, _) => {
+                hits.fetch_add(1, Ordering::SeqCst);
+                if violate {
+                    frame(0, 0, 0, b"x")
+                } else {
+                    frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0])
+                }
+            }
+            _ => continue,
+        };
+        io.write_all(&reply).await.unwrap();
     }
 }
 
@@ -377,4 +499,294 @@ async fn metadata_accept_reaches_the_server_for_list_and_watch() {
         vec![ACCEPT_JSON.to_owned()],
         "plain requests keep asking for plain JSON"
     );
+}
+
+fn posts(server: &Server) -> usize {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p.starts_with("POST"))
+        .count()
+}
+
+async fn post(c: &HyperApiClient, path: &str) -> anyhow::Result<(hyper::StatusCode, String)> {
+    c.request(Method::POST, path, Some("{}".to_owned())).await
+}
+
+/// A leaked slot shrinks a connection's capacity for good: at the server's
+/// limit of 2, a request that timed out, one that was dropped, and a watch
+/// that was aborted must all give their slot back, or later requests would
+/// keep dialling new connections.
+#[tokio::test]
+async fn cancelled_requests_and_watches_release_their_stream_slot() {
+    let w = world("h2-slot");
+    let server = Server::start(&w, 2).await;
+    let client = client_for(&w, server.port, "h2-slot");
+    get_ok(&client).await;
+
+    let c = client.clone();
+    let dropped = tokio::spawn(async move { c.request(Method::GET, "/hang", None).await });
+    wait_for("hang reached server", || {
+        server.accept_for("/hang").len() == 1
+    })
+    .await;
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.request(Method::GET, "/hang", None),
+    )
+    .await;
+    assert!(timed_out.is_err(), "the hung request must time out");
+    assert_eq!(
+        client.h2.active(),
+        1,
+        "only the unfinished request holds a slot"
+    );
+    dropped.abort();
+
+    let events = Arc::new(AtomicUsize::new(0));
+    let watch = spawn_watches(&client, 1, &events).pop().unwrap();
+    wait_for("watch event", || events.load(Ordering::SeqCst) == 1).await;
+    watch.abort();
+
+    wait_for("slots released", || client.h2.active() == 0).await;
+    for _ in 0..3 {
+        get_ok(&client).await;
+    }
+    assert_eq!(
+        server.accepts(),
+        1,
+        "N+1 requests at a cap of N must reuse the connection once slots are free"
+    );
+}
+
+/// Replaying a POST the server already processed creates the object twice
+/// (or fails with a spurious AlreadyExists). A connection killed with GOAWAY
+/// after the server accepted the POST must surface the error, not resend.
+#[tokio::test]
+async fn written_post_is_not_retried_when_goaway_covers_its_stream() {
+    let w = world("h2-nopost");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-nopost");
+    get_ok(&client).await;
+
+    let r = tokio::time::timeout(Duration::from_secs(5), post(&client, "/die"))
+        .await
+        .expect("must not hang");
+    assert!(r.is_err(), "the POST must fail, got {r:?}");
+    assert_eq!(
+        posts(&server),
+        1,
+        "the POST must reach the server exactly once"
+    );
+    assert_eq!(server.accepts(), 1, "no retry means no new connection");
+}
+
+/// A GOAWAY the client raises itself (the peer broke the protocol after the
+/// POST was written) is not the peer's proof it ignored the stream: resending
+/// could create the object twice.
+#[tokio::test]
+async fn written_post_is_not_retried_on_a_locally_raised_goaway() {
+    let w = world("h2-localgoaway");
+    let server = Server::start(&w, 200).await;
+    server.goaway_below_next.store(true, Ordering::SeqCst);
+    server.protocol_error.store(true, Ordering::SeqCst);
+    let client = client_for(&w, server.port, "h2-localgoaway");
+    get_ok(&client).await;
+
+    let r = tokio::time::timeout(Duration::from_secs(5), post(&client, "/api/v1/pods"))
+        .await
+        .expect("must not hang");
+    assert!(r.is_err(), "the POST must fail, got {r:?}");
+    assert_eq!(server.goaway_below_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.accepts(), 1, "no retry means no new connection");
+}
+
+/// A replayed PUT or DELETE that already succeeded comes back as a spurious
+/// 409 or 404; only safe methods are resent after the server may have acted.
+#[tokio::test]
+async fn processed_put_is_not_replayed() {
+    let w = world("h2-put");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-put");
+    get_ok(&client).await;
+
+    let r = client
+        .request(Method::PUT, "/die", Some("{}".to_owned()))
+        .await;
+    assert!(r.is_err(), "got {r:?}");
+    assert_eq!(server.accepts(), 1, "no replay means no new connection");
+}
+
+/// The same failure on a GET is safe to replay, as Go's net/http does.
+#[tokio::test]
+async fn get_is_retried_after_the_connection_dies_mid_flight() {
+    let w = world("h2-getretry");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-getretry");
+    get_ok(&client).await;
+    server.kill.send_modify(|g| *g += 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    get_ok(&client).await;
+    assert_eq!(server.accepts(), 2);
+}
+
+/// A GOAWAY whose last-stream-id is below the POST's stream proves the
+/// server never processed it, so a retry on a fresh connection loses no
+/// request: the POST must succeed and reach the real server exactly once.
+#[tokio::test]
+async fn post_above_goaway_last_stream_id_is_retried_once() {
+    let w = world("h2-goaway-below");
+    let server = Server::start(&w, 200).await;
+    server.goaway_below_next.store(true, Ordering::SeqCst);
+    let client = client_for(&w, server.port, "h2-goaway-below");
+    get_ok(&client).await;
+
+    let (status, _) = post(&client, "/api/v1/pods").await.unwrap();
+    assert!(status.is_success());
+    assert_eq!(server.goaway_below_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(posts(&server), 1, "the retry reaches the live server once");
+    assert_eq!(server.accepts(), 2);
+}
+
+/// REFUSED_STREAM guarantees the server did nothing with the stream; a
+/// busy server's refusal must not turn into a failed create.
+#[tokio::test]
+async fn refused_stream_is_retried_even_for_post() {
+    let w = world("h2-refused");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-refused");
+    get_ok(&client).await;
+    server.refuse.store(1, Ordering::SeqCst);
+
+    let (status, _) = post(&client, "/api/v1/pods").await.unwrap();
+    assert!(status.is_success());
+    assert_eq!(
+        posts(&server),
+        1,
+        "the refused attempt never ran, the retry did"
+    );
+}
+
+/// Graceful GOAWAY(NO_ERROR) is how an apiserver drains: the request already
+/// in flight must complete, and new requests must not be sent to the draining
+/// connection (they would be refused) but to a fresh one.
+#[tokio::test]
+async fn graceful_goaway_finishes_open_streams_and_moves_new_ones() {
+    let w = world("h2-drain");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-drain");
+    get_ok(&client).await;
+
+    let c = client.clone();
+    let slow = tokio::spawn(async move { c.request(Method::GET, "/slow", None).await });
+    wait_for("slow reached server", || {
+        server.accept_for("/slow").len() == 1
+    })
+    .await;
+    server.drain.send_modify(|g| *g += 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    get_ok(&client).await;
+    assert_eq!(
+        server.accepts(),
+        2,
+        "new request goes to a fresh connection"
+    );
+    assert!(!slow.is_finished());
+    server.release.notify_one();
+    let (status, body) = slow.await.unwrap().unwrap();
+    assert!(status.is_success() && body == "ok", "{status} {body}");
+}
+
+/// A server advertising MAX_CONCURRENT_STREAMS = 0 is legal (streams queue
+/// until it raises it); the dial must still succeed instead of failing every
+/// time.
+#[tokio::test]
+async fn zero_max_concurrent_streams_does_not_fail_the_dial() {
+    let w = world("h2-zero");
+    let server = Server::start(&w, 0).await;
+    let client = client_for(&w, server.port, "h2-zero");
+    let c = client.clone();
+    let queued = tokio::spawn(async move { c.request(Method::GET, "/healthz", None).await });
+    wait_for("connection pooled", || client.h2.len() == 1).await;
+    assert_eq!(server.accepts(), 1);
+    queued.abort();
+}
+
+/// An omitted limit means unlimited (RFC 9113): everything shares one
+/// connection.
+#[tokio::test]
+async fn omitted_max_concurrent_streams_is_unlimited() {
+    let w = world("h2-omitted");
+    let server = Server::start_with(&w, None).await;
+    let client = client_for(&w, server.port, "h2-omitted");
+    let events = Arc::new(AtomicUsize::new(0));
+    let _watches = spawn_watches(&client, 150, &events);
+    wait_for("150 watch events", || events.load(Ordering::SeqCst) == 150).await;
+    assert_eq!(server.accepts(), 1);
+}
+
+/// A LIST that fills the 4 MiB connection window while nobody reads it must
+/// not stop the driver from answering PINGs, or keepalive would kill a healthy
+/// connection (and every informer on it).
+#[tokio::test]
+async fn unread_large_response_does_not_starve_keepalive() {
+    let w = world("h2-pong");
+    let server = Server::start(&w, 200).await;
+    let mut client = HyperApiClient::new(
+        format!("https://127.0.0.1:{}", server.port),
+        kubeconfig_client(&data_kubeconfig(&tmp_dir("h2-pong"), server.port, &w))
+            .unwrap()
+            .connector,
+        None,
+    );
+    client.h2_keepalive = (Duration::from_millis(30), Duration::from_millis(300));
+    let held = client
+        .send(&Method::GET, "/big", ACCEPT_JSON, "", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    get_ok(&client).await;
+    assert_eq!(
+        server.accepts(),
+        1,
+        "the connection must have survived ~30 keepalive rounds"
+    );
+    drop(held);
+}
+
+async fn duplex_sender(generation_tag: &str) -> (h2conn::Sender, Arc<AtomicBool>) {
+    let (a, b) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        let mut conn = h2::server::handshake(b).await.unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    h2conn::handshake(a, (Duration::from_secs(30), Duration::from_secs(10)))
+        .await
+        .unwrap_or_else(|e| panic!("{generation_tag}: {e}"))
+}
+
+/// A caller's generation can be stale if a credential reload lands after it
+/// read it. Pruning with it must keep newer connections, or a straggler
+/// would tear down the connection made with the new certificate and force
+/// every informer to redial.
+#[tokio::test]
+async fn stale_generation_never_prunes_a_newer_connection() {
+    let pool = h2conn::Pool::default();
+    let (s5, d5) = duplex_sender("g5").await;
+    drop(pool.add(s5, 5, d5));
+    assert!(
+        pool.claim(3).is_some(),
+        "a stale claim may use the newer connection"
+    );
+    assert_eq!(pool.len(), 1);
+
+    let (s3, d3) = duplex_sender("g3").await;
+    drop(pool.add(s3, 3, d3));
+    assert_eq!(pool.len(), 2, "a stale add must not drop generation 5");
+
+    assert!(pool.claim(7).is_none());
+    assert_eq!(pool.len(), 0, "a current claim drops everything older");
 }

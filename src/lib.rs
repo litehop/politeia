@@ -681,10 +681,13 @@ const MAX_IDLE_CONNS: usize = 4;
 /// deadline and leaves the caller's retry loop room to act.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Methods safe to resend after the server may have acted. PUT and DELETE are
+/// idempotent in HTTP but a replay after success surfaces as a spurious 409 or
+/// 404 to the caller; like Go's net/http, only safe methods are replayed.
 fn is_idempotent(method: &Method) -> bool {
     matches!(
         *method,
-        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
     )
 }
 

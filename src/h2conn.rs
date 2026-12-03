@@ -32,7 +32,7 @@ pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_WINDOW: u32 = 1 << 20;
 const CONN_WINDOW: u32 = 4 << 20;
 
-type Sender = h2::client::SendRequest<Bytes>;
+pub(crate) type Sender = h2::client::SendRequest<Bytes>;
 
 struct Entry {
     sender: Sender,
@@ -75,14 +75,17 @@ pub(crate) struct SendError {
 }
 
 impl SendError {
-    /// Replaying is safe when the server cannot have acted on the request:
-    /// it never left, or the server refused it / is going away. Otherwise
-    /// only an idempotent method may go again.
-    pub(crate) fn can_retry(&self, idempotent: bool) -> bool {
+    /// Replaying is safe when the server cannot have acted on the request: it
+    /// never left, or the server refused the stream (REFUSED_STREAM), or its
+    /// GOAWAY named a last-stream-id below this stream. h2 fails a stream with
+    /// the peer's GOAWAY only in that last case; streams at or below the id
+    /// end with a broken-pipe I/O error once the connection closes. Otherwise
+    /// only a replayable method may go again.
+    pub(crate) fn can_retry(&self, replayable: bool) -> bool {
         !self.written
-            || idempotent
-            || self.err.is_go_away()
-            || self.err.reason() == Some(h2::Reason::REFUSED_STREAM)
+            || replayable
+            || (self.err.is_remote()
+                && (self.err.is_go_away() || self.err.reason() == Some(h2::Reason::REFUSED_STREAM)))
     }
 
     pub(crate) fn into_error(self) -> anyhow::Error {
@@ -99,11 +102,19 @@ impl Pool {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Drops connections that are closed, going away, or made with other TLS
-    /// material than `generation`. In-flight streams on them run to the end.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        conns.iter().map(|c| c.active.load(Ordering::SeqCst)).sum()
+    }
+
+    /// Drops connections that are closed, going away, or made with TLS
+    /// material older than `generation`. In-flight streams on them run to the
+    /// end. A caller's generation can be stale (a reload landed after it read
+    /// it), so newer connections are never dropped.
     fn prune(conns: &mut Vec<Entry>, generation: u64) {
         conns.retain_mut(|c| {
-            c.generation == generation
+            c.generation >= generation
                 && !c.dead.load(Ordering::SeqCst)
                 && !matches!(poll_ready_now(&mut c.sender), Poll::Ready(Err(_)))
         });
@@ -155,9 +166,11 @@ impl Pool {
     }
 }
 
-/// Handshakes on `io`, waits for the server's SETTINGS (h2 holds streams at
-/// zero capacity until they arrive, so the limit is known afterwards), and
-/// spawns the connection driver with keepalive.
+/// Handshakes on `io`, waits for the server's SETTINGS, and spawns the
+/// connection driver with keepalive. h2 assumes no stream limit until
+/// SETTINGS arrive, so a first PING is answered before the connection is
+/// shared: the server sends SETTINGS before it can answer. A limit the server
+/// omits stays unlimited and a limit of 0 stays 0 (streams queue in h2).
 pub(crate) async fn handshake<T>(
     io: T,
     keepalive: (Duration, Duration),
@@ -175,17 +188,22 @@ where
     let mut ping = conn.ping_pong();
     let dead = Arc::new(AtomicBool::new(false));
     let flag = dead.clone();
+    let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let keepalive_loop = async {
             let Some(ping) = ping.as_mut() else {
                 return std::future::pending::<()>().await;
             };
+            let mut settled = Some(settled_tx);
             loop {
-                tokio::time::sleep(keepalive.0).await;
                 match tokio::time::timeout(keepalive.1, ping.ping(h2::Ping::opaque())).await {
                     Ok(Ok(_)) => {}
                     _ => return,
                 }
+                if let Some(tx) = settled.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(keepalive.0).await;
             }
         };
         tokio::select! {
@@ -200,12 +218,9 @@ where
         }
         flag.store(true, Ordering::SeqCst);
     });
-    while sender.current_max_send_streams() == 0 {
-        if dead.load(Ordering::SeqCst) {
-            anyhow::bail!("HTTP/2 connection closed before SETTINGS");
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    settled_rx
+        .await
+        .map_err(|_| anyhow::anyhow!("HTTP/2 connection closed before SETTINGS"))?;
     Ok((sender, dead))
 }
 
