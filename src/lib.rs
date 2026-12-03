@@ -3,6 +3,7 @@
 /// Reads a kubeconfig file, extracts TLS credentials, and builds a tokio-rustls
 /// TlsConnector for mTLS connections to a Kubernetes-style API server. Also
 /// provides a minimal hyper HTTP/1.1 API client with watch-streaming support.
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -15,6 +16,8 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, warn};
+
+mod h2conn;
 
 /// Parsed credentials extracted from a kubeconfig file.
 pub struct ClientCreds {
@@ -88,6 +91,11 @@ pub fn extract_yaml_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// ALPN offer: HTTP/2 first, HTTP/1.1 for servers that do not speak it.
+fn alpn_protocols() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
+
 /// Build a tokio-rustls TlsConnector from parsed kubeconfig credentials.
 ///
 /// Configures mTLS: the CA cert is used to verify the server; the client
@@ -107,10 +115,11 @@ pub fn build_tls_connector(creds: &ClientCreds) -> anyhow::Result<TlsConnector> 
     let client_cert_chain = vec![creds.client_cert.clone()];
     let client_key = creds.client_key.clone_key();
 
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_client_auth_cert(client_cert_chain, client_key)
         .context("configure mTLS client cert")?;
+    config.alpn_protocols = alpn_protocols();
 
     Ok(TlsConnector::from(Arc::new(config)))
 }
@@ -130,9 +139,10 @@ pub fn build_ca_only_tls_connector(
     }
     anyhow::ensure!(!root_store.is_empty(), "no CA certificates supplied");
 
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols();
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -205,13 +215,14 @@ fn build_client_config(
     anyhow::ensure!(!chain.is_empty(), "no certificate in client cert PEM");
     let key = PrivateKeyDer::from_pem_slice(key_pem).context("parse client key PEM")?;
 
-    let config =
+    let mut config =
         rustls::ClientConfig::builder_with_provider(Arc::new(rustls_post_quantum::provider()))
             .with_safe_default_protocol_versions()
             .context("select TLS protocol versions")?
             .with_root_certificates(root_store)
             .with_client_auth_cert(chain, key)
             .context("configure mTLS client cert (cert/key mismatch?)")?;
+    config.alpn_protocols = alpn_protocols();
     Ok(Arc::new(config))
 }
 
@@ -577,11 +588,16 @@ pub fn in_cluster_client() -> anyhow::Result<HyperApiClient> {
 // when using mTLS client-cert auth alone.
 // ---------------------------------------------------------------------------
 
-/// A minimal HTTP/1.1 mTLS API client backed by hyper.
+/// A minimal mTLS API client.
 ///
-/// Non-watch requests reuse keep-alive connections, so DNS resolution, the TCP
-/// connect and the TLS handshake happen once per connection, not per request.
-/// Each watch opens and owns its own connection.
+/// When the server negotiates `h2` (ALPN), every request and watch is a stream
+/// on one shared HTTP/2 connection; another is opened only when the server's
+/// advertised stream limit is reached. A connection made before a TLS material
+/// change is no longer used for new streams, so the next stream dials with the
+/// new trust roots and client certificate.
+///
+/// Against a server that only speaks HTTP/1.1, non-watch requests reuse
+/// keep-alive connections and each watch opens and owns its own connection.
 pub struct HyperApiClient {
     /// Base URL of the API server, e.g. "https://127.0.0.1:6443".
     pub server: String,
@@ -592,6 +608,8 @@ pub struct HyperApiClient {
     pub bearer: Option<BearerSource>,
     idle: std::sync::Mutex<Vec<Conn>>,
     connect_timeout: std::time::Duration,
+    h2: h2conn::Pool,
+    h2_keepalive: (std::time::Duration, std::time::Duration),
 }
 
 /// An established HTTP/1.1 connection and the connector generation it was
@@ -600,6 +618,59 @@ struct Conn {
     sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
     generation: u64,
 }
+
+/// The connection a request goes out on, and whether it was already open
+/// (so a failure may just be the server having closed it).
+enum Lease {
+    H2(h2conn::Claim, bool),
+    H1(Conn, bool),
+}
+
+/// A response body from either protocol.
+enum RespBody {
+    H1(hyper::body::Incoming),
+    H2(h2conn::RecvBody),
+}
+
+impl hyper::body::Body for RespBody {
+    type Data = bytes::Bytes;
+    type Error = anyhow::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, anyhow::Error>>> {
+        match &mut *self {
+            RespBody::H1(b) => std::pin::Pin::new(b)
+                .poll_frame(cx)
+                .map_err(anyhow::Error::new),
+            RespBody::H2(b) => std::pin::Pin::new(b)
+                .poll_frame(cx)
+                .map_err(anyhow::Error::new),
+        }
+    }
+}
+
+/// A response head and body, plus the HTTP/1.1 connection to park once the
+/// body is read.
+struct Sent {
+    status: hyper::StatusCode,
+    body: RespBody,
+    conn: Option<Conn>,
+    generation: u64,
+}
+
+pub const ACCEPT_JSON: &str = "application/json";
+
+/// Asks for a `PartialObjectMetadataList`, falling back to the full list from a
+/// server that does not support it.
+pub const ACCEPT_METADATA_LIST: &str =
+    "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
+
+/// Asks for `PartialObjectMetadata` objects (and watch events), falling back to
+/// full objects.
+pub const ACCEPT_METADATA: &str =
+    "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json";
 
 /// Idle keep-alive connections retained per client. Each holds TLS buffers, so
 /// the cap is small; a burst beyond it just closes the surplus.
@@ -610,10 +681,13 @@ const MAX_IDLE_CONNS: usize = 4;
 /// deadline and leaves the caller's retry loop room to act.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Methods safe to resend after the server may have acted. PUT and DELETE are
+/// idempotent in HTTP but a replay after success surfaces as a spurious 409 or
+/// 404 to the caller; like Go's net/http, only safe methods are replayed.
 fn is_idempotent(method: &Method) -> bool {
     matches!(
         *method,
-        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
     )
 }
 
@@ -665,14 +739,24 @@ impl HyperApiClient {
             bearer,
             idle: std::sync::Mutex::new(Vec::new()),
             connect_timeout: CONNECT_TIMEOUT,
+            h2: h2conn::Pool::default(),
+            h2_keepalive: (h2conn::KEEPALIVE_INTERVAL, h2conn::KEEPALIVE_TIMEOUT),
         }
     }
 
-    /// Open a new HTTP/1.1 connection (resolve, TCP connect, TLS handshake),
-    /// bounded by the connect timeout.
-    async fn open(&self, host: &str, addr: &str) -> anyhow::Result<Conn> {
+    /// Dial the server (resolve, TCP connect, TLS handshake), bounded by the
+    /// connect timeout. A server that negotiated `h2` gets a pooled shared
+    /// connection with one stream reserved; any other gets a new HTTP/1.1
+    /// connection.
+    async fn open(&self, host: &str, addr: &str) -> anyhow::Result<Lease> {
         let connect = async {
             let (io, generation) = self.connect(host, addr).await?;
+            if io.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
+                self.h2.h1_server.store(false, Ordering::SeqCst);
+                let (sender, dead) = h2conn::handshake(io.into_inner(), self.h2_keepalive).await?;
+                return anyhow::Ok(Lease::H2(self.h2.add(sender, generation, dead), false));
+            }
+            self.h2.h1_server.store(true, Ordering::SeqCst);
             let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .context("HTTP/1.1 handshake")?;
@@ -681,7 +765,7 @@ impl HyperApiClient {
                     debug!("HTTP connection ended: {e}");
                 }
             });
-            anyhow::Ok(Conn { sender, generation })
+            anyhow::Ok(Lease::H1(Conn { sender, generation }, false))
         };
         tokio::time::timeout(self.connect_timeout, connect)
             .await
@@ -691,6 +775,138 @@ impl HyperApiClient {
                     self.connect_timeout
                 )
             })?
+    }
+
+    /// A connection to send one request on: a stream with spare capacity on a
+    /// shared HTTP/2 connection, a pooled HTTP/1.1 one, or a new connection.
+    /// When every HTTP/2 connection is at the server's stream limit another is
+    /// opened (up to a bound, then the stream queues on the least loaded one).
+    async fn lease(&self, host: &str, addr: &str) -> anyhow::Result<Lease> {
+        if let Some(c) = self.h2.claim(self.connector.generation()) {
+            return Ok(Lease::H2(c, true));
+        }
+        if let Some(c) = self.take_idle() {
+            return Ok(Lease::H1(c, true));
+        }
+        if self.h2.h1_server.load(Ordering::SeqCst) {
+            return self.open(host, addr).await;
+        }
+        let _opening = self.h2.opening.lock().await;
+        let generation = self.connector.generation();
+        if let Some(c) = self.h2.claim(generation) {
+            return Ok(Lease::H2(c, true));
+        }
+        if self.h2.len() >= h2conn::MAX_CONNS {
+            if let Some(c) = self.h2.claim_queued(generation) {
+                return Ok(Lease::H2(c, true));
+            }
+        }
+        self.open(host, addr).await
+    }
+
+    /// Build the request head for HTTP/1.1 (origin-form target and `Host`) or
+    /// HTTP/2 (absolute URI; pseudo-headers are derived from it).
+    fn request_head(
+        &self,
+        method: &Method,
+        path: &str,
+        host: &str,
+        accept: &str,
+        content_type: Option<&str>,
+        h2: bool,
+    ) -> anyhow::Result<hyper::http::request::Builder> {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .header("Accept", accept);
+        builder = if h2 {
+            builder.uri(format!("{}{path}", self.server))
+        } else {
+            builder.uri(path).header("Host", host)
+        };
+        if let Some(ct) = content_type {
+            builder = builder.header("Content-Type", ct);
+        }
+        if let Some(h) = self.authorization() {
+            builder = builder.header("Authorization", h);
+        }
+        Ok(builder)
+    }
+
+    /// Send one request and return its response head and unread body.
+    async fn send(
+        &self,
+        method: &Method,
+        path: &str,
+        accept: &str,
+        content_type: &str,
+        body: Option<&str>,
+    ) -> anyhow::Result<Sent> {
+        let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
+        let body_bytes = body
+            .map(|s| bytes::Bytes::from(s.to_owned()))
+            .unwrap_or_default();
+        let content_type = body.map(|_| content_type);
+        for attempt in 1.. {
+            match self.lease(&host, &addr).await? {
+                Lease::H2(claim, reused) => {
+                    let req = self
+                        .request_head(method, path, &host, accept, content_type, true)?
+                        .body(())
+                        .context("build request")?;
+                    let generation = claim.generation;
+                    match claim.send(req, body_bytes.clone()).await {
+                        Ok((parts, body)) => {
+                            return Ok(Sent {
+                                status: parts.status,
+                                body: RespBody::H2(body),
+                                conn: None,
+                                generation,
+                            });
+                        }
+                        Err(e) if attempt < 3 && reused && e.can_retry(is_idempotent(method)) => {
+                            continue;
+                        }
+                        Err(e) => return Err(e.into_error().context("send request")),
+                    }
+                }
+                Lease::H1(mut conn, from_pool) => {
+                    let mut builder =
+                        self.request_head(method, path, &host, accept, content_type, false)?;
+                    if content_type.is_some() {
+                        builder = builder.header("Content-Length", body_bytes.len().to_string());
+                    }
+                    let req = builder
+                        .body(http_body_util::Full::new(body_bytes.clone()))
+                        .context("build request")?;
+
+                    // A pooled connection can have been closed by the server since
+                    // it was parked. If it never took the request (`ready` fails or
+                    // the send is cancelled) any method may go again on a fresh
+                    // connection; if it died mid-flight only an idempotent one may.
+                    if let Err(e) = conn.sender.ready().await {
+                        if from_pool {
+                            continue;
+                        }
+                        return Err(anyhow::Error::new(e).context("connection not ready"));
+                    }
+                    let resp = match conn.sender.send_request(req).await {
+                        Ok(r) => r,
+                        Err(e) if from_pool && (e.is_canceled() || is_idempotent(method)) => {
+                            continue;
+                        }
+                        Err(e) => return Err(anyhow::Error::new(e).context("send request")),
+                    };
+                    let generation = conn.generation;
+                    return Ok(Sent {
+                        status: resp.status(),
+                        body: RespBody::H1(resp.into_body()),
+                        conn: Some(conn),
+                        generation,
+                    });
+                }
+            }
+        }
+        unreachable!("loop exits by return")
     }
 
     /// Pop a live idle connection made with the current TLS material; stale
@@ -780,8 +996,34 @@ impl HyperApiClient {
         body: Option<String>,
         content_type: &str,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
-        self.request_with_content_type_timeout(method, path, body, content_type, REQUEST_TIMEOUT)
-            .await
+        self.request_with_content_type_timeout(
+            method,
+            path,
+            body,
+            content_type,
+            ACCEPT_JSON,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// A bodyless request with an explicit `Accept`, e.g.
+    /// [`ACCEPT_METADATA_LIST`] to list `PartialObjectMetadata`.
+    pub async fn request_accept(
+        &self,
+        method: Method,
+        path: &str,
+        accept: &str,
+    ) -> anyhow::Result<(hyper::StatusCode, String)> {
+        self.request_with_content_type_timeout(
+            method,
+            path,
+            None,
+            "application/json",
+            accept,
+            REQUEST_TIMEOUT,
+        )
+        .await
     }
 
     /// [`request_with_content_type`], but with the request timeout as an explicit
@@ -794,72 +1036,23 @@ impl HyperApiClient {
         path: &str,
         body: Option<String>,
         content_type: &str,
+        accept: &str,
         request_timeout: std::time::Duration,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
-        let call = async move {
+        let call = Box::pin(async move {
             use http_body_util::BodyExt;
-            let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
-            let body_bytes = body
-                .as_deref()
-                .map(|s| bytes::Bytes::from(s.to_owned()))
-                .unwrap_or_default();
-
-            let mut reused = self.take_idle();
-            loop {
-                let from_pool = reused.is_some();
-                let mut conn = match reused.take() {
-                    Some(c) => c,
-                    None => self.open(&host, &addr).await?,
-                };
-
-                let mut builder = Request::builder()
-                    .method(method.clone())
-                    .uri(path)
-                    .header("Host", &host)
-                    .header("Accept", "application/json");
-                if body.is_some() {
-                    builder = builder
-                        .header("Content-Type", content_type)
-                        .header("Content-Length", body_bytes.len().to_string());
-                }
-                if let Some(h) = self.authorization() {
-                    builder = builder.header("Authorization", h);
-                }
-                let req = builder
-                    .body(http_body_util::Full::new(body_bytes.clone()))
-                    .context("build request")?;
-
-                // A pooled connection can have been closed by the server since
-                // it was parked. If it never took the request (`ready` fails or
-                // the send is cancelled) any method may go again on a fresh
-                // connection; if it died mid-flight only an idempotent one may.
-                if let Err(e) = conn.sender.ready().await {
-                    if from_pool {
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(e).context("connection not ready"));
-                }
-                let resp = match conn.sender.send_request(req).await {
-                    Ok(r) => r,
-                    Err(e) if from_pool && (e.is_canceled() || is_idempotent(&method)) => {
-                        continue;
-                    }
-                    Err(e) => return Err(anyhow::Error::new(e).context("send request")),
-                };
-                let status = resp.status();
-                let text = String::from_utf8_lossy(
-                    &resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .context("read body")?
-                        .to_bytes(),
-                )
-                .into_owned();
+            let sent = self
+                .send(&method, path, accept, content_type, body.as_deref())
+                .await?;
+            let text = String::from_utf8_lossy(
+                &sent.body.collect().await.context("read body")?.to_bytes(),
+            )
+            .into_owned();
+            if let Some(conn) = sent.conn {
                 self.put_idle(conn);
-                return anyhow::Ok((status, text));
             }
-        };
+            anyhow::Ok((sent.status, text))
+        });
 
         tokio::time::timeout(request_timeout, call)
             .await
@@ -871,56 +1064,52 @@ impl HyperApiClient {
     /// Calls `on_event` for each successfully parsed JSON value. Incomplete
     /// lines (no trailing `\n`) are buffered until the next frame. Malformed
     /// lines are logged and skipped.
+    ///
+    /// A stream that breaks mid-watch (connection lost, GOAWAY, reset) is an
+    /// error, so the caller's reconnect loop runs; a clean end of stream is Ok.
     pub async fn watch_stream(
         &self,
         path: &str,
+        on_event: impl FnMut(Value),
+    ) -> anyhow::Result<()> {
+        self.watch_stream_accept(path, ACCEPT_JSON, on_event).await
+    }
+
+    /// [`Self::watch_stream`] with an explicit `Accept`, e.g.
+    /// [`ACCEPT_METADATA`] to receive `PartialObjectMetadata` events.
+    pub async fn watch_stream_accept(
+        &self,
+        path: &str,
+        accept: &str,
         on_event: impl FnMut(Value),
     ) -> anyhow::Result<()> {
         // Connecting and sending the initial watch request is not long-lived,
         // so it gets the same bounded treatment as a normal request. Only the
         // frame-read loop below — the watch itself — is allowed to run
         // indefinitely, guarded instead by the per-frame idle timeout.
-        let setup = async move {
-            let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
-            let Conn {
-                mut sender,
-                generation,
-            } = self.open(&host, &addr).await?;
-
-            let mut builder = Request::builder()
-                .method(Method::GET)
-                .uri(path)
-                .header("Host", &host)
-                .header("Accept", "application/json");
-            if let Some(h) = self.authorization() {
-                builder = builder.header("Authorization", h);
+        let setup = Box::pin(async move {
+            let sent = self
+                .send(&Method::GET, path, accept, ACCEPT_JSON, None)
+                .await?;
+            if !sent.status.is_success() {
+                anyhow::bail!("watch returned HTTP {}", sent.status);
             }
-            let req = builder
-                .body(http_body_util::Full::new(bytes::Bytes::new()))
-                .context("build watch request")?;
+            anyhow::Ok(sent)
+        });
 
-            let resp: hyper::Response<hyper::body::Incoming> = sender
-                .send_request(req)
-                .await
-                .context("send watch request")?;
-            if !resp.status().is_success() {
-                anyhow::bail!("watch returned HTTP {}", resp.status());
-            }
-            anyhow::Ok((resp, generation))
-        };
-
-        let (resp, generation) = tokio::time::timeout(REQUEST_TIMEOUT, setup)
+        let sent = tokio::time::timeout(REQUEST_TIMEOUT, setup)
             .await
             .with_context(|| {
                 format!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}")
             })??;
+        let generation = sent.generation;
 
         // A watch can outlive the TLS material it was opened with, and would
         // keep trusting a rotated-out CA and presenting a rotated-out client
         // cert. Ending it cleanly makes the caller's reconnect loop reopen it
         // on the new connector.
         tokio::select! {
-            r = read_watch_frames(resp.into_body(), WATCH_IDLE_TIMEOUT, path, on_event) => r,
+            r = read_watch_frames(sent.body, WATCH_IDLE_TIMEOUT, path, on_event) => r,
             () = self.connector.superseded(generation) => {
                 warn!("watch on {path} ended: TLS material was replaced; reconnect to use it");
                 Ok(())
@@ -967,8 +1156,8 @@ where
             }
             Ok(None) => break,
             Ok(Some(Err(e))) => {
-                warn!("watch stream error: {e}");
-                break;
+                warn!("watch stream on {path} error: {e}");
+                return Err(anyhow::anyhow!("watch stream on {path} broke: {e}"));
             }
             Ok(Some(Ok(frame))) => {
                 let frame: hyper::body::Frame<bytes::Bytes> = frame;
@@ -1004,6 +1193,9 @@ pub fn drain_watch_buffer(buf: &mut String, handler: &mut impl FnMut(Value)) {
         }
     }
 }
+
+#[cfg(test)]
+mod h2_tests;
 
 #[cfg(test)]
 mod reload_tests;
@@ -1500,6 +1692,7 @@ mod tests {
                 "/api/v1/nodes",
                 None,
                 "application/json",
+                ACCEPT_JSON,
                 request_timeout,
             ),
         )

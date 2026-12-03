@@ -54,6 +54,11 @@ impl World {
     /// Server config that presents this world's server cert and demands a
     /// client cert signed by this world's CA.
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor_alpn(&[])
+    }
+
+    /// [`Self::acceptor`] offering `alpn` in preference order.
+    pub(crate) fn acceptor_alpn(&self, alpn: &[&[u8]]) -> TlsAcceptor {
         let provider = Arc::new(rustls_post_quantum::provider());
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -70,12 +75,13 @@ impl World {
         )
         .build()
         .unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.server_cert.clone()], self.server_key.clone_key())
             .unwrap();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         TlsAcceptor::from(Arc::new(cfg))
     }
 

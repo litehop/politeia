@@ -23,8 +23,13 @@ watch-streaming support for Kubernetes-style API servers.
 - **`in_cluster_client`** — build a `HyperApiClient` from the pod's ServiceAccount
   (`KUBERNETES_SERVICE_HOST`/`_PORT`, `ca.crt`, rotating `token` re-read every
   minute); TLS is CA-only (`build_ca_only_tls_connector`), no client cert.
-- **`HyperApiClient`** — a minimal HTTP/1.1-over-TLS client that opens a fresh
-  connection per request; supports plain requests, custom content types, and
+- **`HyperApiClient`** — a minimal TLS client for the API server. When the
+  server negotiates `h2` (ALPN), every request and watch is a stream on a
+  shared HTTP/2 connection; a further connection is opened only when the
+  server's `MAX_CONCURRENT_STREAMS` is reached. Otherwise it falls back to
+  pooled HTTP/1.1 connections (one per watch). Supports plain requests, custom
+  content types, per-call `Accept` (`request_accept`, `watch_stream_accept`,
+  `ACCEPT_METADATA_LIST`, `ACCEPT_METADATA` for `PartialObjectMetadata`), and
   newline-delimited JSON **watch streams**.
 - **`drain_watch_buffer`** — the canonical newline-delimited-JSON watch-event
   parser used by `HyperApiClient::watch_stream`, exported for reuse.
