@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     /// Answer every request on a connection until the client leaves.
     KeepAlive,
     /// Answer the first request on a connection, then close it after a pause
@@ -19,9 +19,9 @@ enum Mode {
 }
 
 #[derive(Default)]
-struct Counts {
-    accepts: AtomicUsize,
-    requests: AtomicUsize,
+pub(crate) struct Counts {
+    pub(crate) accepts: AtomicUsize,
+    pub(crate) requests: AtomicUsize,
 }
 
 async fn serve(w: &World, mode: Mode) -> (u16, Arc<Counts>) {
@@ -30,7 +30,7 @@ async fn serve(w: &World, mode: Mode) -> (u16, Arc<Counts>) {
 
 /// Like [`serve`], but the TLS identity is read from `acceptor` at each accept
 /// so a test can rotate the server while pooled connections stay open.
-async fn serve_with(
+pub(crate) async fn serve_with(
     acceptor: Arc<std::sync::Mutex<TlsAcceptor>>,
     mode: Mode,
 ) -> (u16, Arc<Counts>) {
