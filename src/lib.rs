@@ -840,6 +840,7 @@ impl HyperApiClient {
         accept: &str,
         content_type: &str,
         body: Option<&str>,
+        evict: &h2conn::Evict,
     ) -> anyhow::Result<Sent> {
         let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
         let body_bytes = body
@@ -854,6 +855,7 @@ impl HyperApiClient {
                         .body(())
                         .context("build request")?;
                     let generation = claim.generation;
+                    evict.record(&claim);
                     match claim.send(req, body_bytes.clone()).await {
                         Ok((parts, body)) => {
                             return Ok(Sent {
@@ -1039,10 +1041,11 @@ impl HyperApiClient {
         accept: &str,
         request_timeout: std::time::Duration,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
-        let call = Box::pin(async move {
+        let evict = h2conn::Evict::default();
+        let call = Box::pin(async {
             use http_body_util::BodyExt;
             let sent = self
-                .send(&method, path, accept, content_type, body.as_deref())
+                .send(&method, path, accept, content_type, body.as_deref(), &evict)
                 .await?;
             let text = String::from_utf8_lossy(
                 &sent.body.collect().await.context("read body")?.to_bytes(),
@@ -1054,9 +1057,15 @@ impl HyperApiClient {
             anyhow::Ok((sent.status, text))
         });
 
-        tokio::time::timeout(request_timeout, call)
-            .await
-            .with_context(|| format!("request to {path} timed out after {request_timeout:?}"))?
+        match tokio::time::timeout(request_timeout, call).await {
+            Ok(r) => r,
+            Err(_) => {
+                evict.evict();
+                Err(anyhow::anyhow!(
+                    "request to {path} timed out after {request_timeout:?}"
+                ))
+            }
+        }
     }
 
     /// Stream newline-delimited JSON events from a watch endpoint.
@@ -1087,9 +1096,10 @@ impl HyperApiClient {
         // so it gets the same bounded treatment as a normal request. Only the
         // frame-read loop below — the watch itself — is allowed to run
         // indefinitely, guarded instead by the per-frame idle timeout.
-        let setup = Box::pin(async move {
+        let evict = h2conn::Evict::default();
+        let setup = Box::pin(async {
             let sent = self
-                .send(&Method::GET, path, accept, ACCEPT_JSON, None)
+                .send(&Method::GET, path, accept, ACCEPT_JSON, None, &evict)
                 .await?;
             if !sent.status.is_success() {
                 anyhow::bail!("watch returned HTTP {}", sent.status);
@@ -1097,11 +1107,13 @@ impl HyperApiClient {
             anyhow::Ok(sent)
         });
 
-        let sent = tokio::time::timeout(REQUEST_TIMEOUT, setup)
-            .await
-            .with_context(|| {
-                format!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}")
-            })??;
+        let sent = match tokio::time::timeout(REQUEST_TIMEOUT, setup).await {
+            Ok(r) => r?,
+            Err(_) => {
+                evict.evict();
+                anyhow::bail!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}");
+            }
+        };
         let generation = sent.generation;
 
         // A watch can outlive the TLS material it was opened with, and would
