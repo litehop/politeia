@@ -1009,6 +1009,29 @@ impl HyperApiClient {
         .await
     }
 
+    /// [`Self::request`] bounded by a caller-chosen `timeout` instead of the
+    /// default [`REQUEST_TIMEOUT`]. When it fires the request's connection is
+    /// evicted from the pool, so the retry dials fresh instead of queueing on
+    /// a blackholed connection until keepalive notices. Wrapping a call in your
+    /// own `tokio::time::timeout` cancels it without evicting.
+    pub async fn request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<(hyper::StatusCode, String)> {
+        self.request_with_content_type_timeout(
+            method,
+            path,
+            body,
+            "application/json",
+            ACCEPT_JSON,
+            timeout,
+        )
+        .await
+    }
+
     /// A bodyless request with an explicit `Accept`, e.g.
     /// [`ACCEPT_METADATA_LIST`] to list `PartialObjectMetadata`.
     pub async fn request_accept(
@@ -1028,11 +1051,11 @@ impl HyperApiClient {
         .await
     }
 
-    /// [`request_with_content_type`], but with the request timeout as an explicit
-    /// parameter rather than the hardcoded [`REQUEST_TIMEOUT`]. This lets tests
-    /// exercise the timeout path (a hung apiserver) in milliseconds instead of
-    /// waiting out the real 30s budget.
-    async fn request_with_content_type_timeout(
+    /// [`Self::request_with_content_type`] and [`Self::request_accept`]
+    /// combined, with the request timeout as an explicit parameter rather than
+    /// the default [`REQUEST_TIMEOUT`]. A timeout evicts the request's
+    /// connection from the pool (see [`Self::request_with_timeout`]).
+    pub async fn request_with_content_type_timeout(
         &self,
         method: Method,
         path: &str,
@@ -1092,6 +1115,17 @@ impl HyperApiClient {
         accept: &str,
         on_event: impl FnMut(Value),
     ) -> anyhow::Result<()> {
+        self.watch_stream_setup_timeout(path, accept, REQUEST_TIMEOUT, on_event)
+            .await
+    }
+
+    async fn watch_stream_setup_timeout(
+        &self,
+        path: &str,
+        accept: &str,
+        setup_timeout: std::time::Duration,
+        on_event: impl FnMut(Value),
+    ) -> anyhow::Result<()> {
         // Connecting and sending the initial watch request is not long-lived,
         // so it gets the same bounded treatment as a normal request. Only the
         // frame-read loop below — the watch itself — is allowed to run
@@ -1107,11 +1141,11 @@ impl HyperApiClient {
             anyhow::Ok(sent)
         });
 
-        let sent = match tokio::time::timeout(REQUEST_TIMEOUT, setup).await {
+        let sent = match tokio::time::timeout(setup_timeout, setup).await {
             Ok(r) => r?,
             Err(_) => {
                 evict.evict();
-                anyhow::bail!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}");
+                anyhow::bail!("watch connect to {path} timed out after {setup_timeout:?}");
             }
         };
         let generation = sent.generation;
