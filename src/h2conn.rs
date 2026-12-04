@@ -65,7 +65,28 @@ impl Drop for Slot {
 pub(crate) struct Claim {
     sender: Sender,
     slot: Slot,
+    dead: Arc<AtomicBool>,
     pub(crate) generation: u64,
+}
+
+/// The connection a bounded call last used. A call that times out cannot tell
+/// a slow server from a blackholed connection, and the connection would keep
+/// receiving new streams until keepalive notices (~40s by default). `evict`
+/// marks it dead so the pool drops it on the next claim and the retry dials
+/// fresh. Streams already open on it keep running.
+#[derive(Default)]
+pub(crate) struct Evict(Mutex<Option<Arc<AtomicBool>>>);
+
+impl Evict {
+    pub(crate) fn record(&self, claim: &Claim) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(claim.dead.clone());
+    }
+
+    pub(crate) fn evict(&self) {
+        if let Some(dead) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            dead.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 pub(crate) struct SendError {
@@ -125,6 +146,7 @@ impl Pool {
         Claim {
             sender: c.sender.clone(),
             slot: Slot(c.active.clone()),
+            dead: c.dead.clone(),
             generation: c.generation,
         }
     }

@@ -840,6 +840,7 @@ impl HyperApiClient {
         accept: &str,
         content_type: &str,
         body: Option<&str>,
+        evict: &h2conn::Evict,
     ) -> anyhow::Result<Sent> {
         let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
         let body_bytes = body
@@ -854,6 +855,7 @@ impl HyperApiClient {
                         .body(())
                         .context("build request")?;
                     let generation = claim.generation;
+                    evict.record(&claim);
                     match claim.send(req, body_bytes.clone()).await {
                         Ok((parts, body)) => {
                             return Ok(Sent {
@@ -1007,6 +1009,29 @@ impl HyperApiClient {
         .await
     }
 
+    /// [`Self::request`] bounded by a caller-chosen `timeout` instead of the
+    /// default [`REQUEST_TIMEOUT`]. When it fires the request's connection is
+    /// evicted from the pool, so the retry dials fresh instead of queueing on
+    /// a blackholed connection until keepalive notices. Wrapping a call in your
+    /// own `tokio::time::timeout` cancels it without evicting.
+    pub async fn request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<(hyper::StatusCode, String)> {
+        self.request_with_content_type_timeout(
+            method,
+            path,
+            body,
+            "application/json",
+            ACCEPT_JSON,
+            timeout,
+        )
+        .await
+    }
+
     /// A bodyless request with an explicit `Accept`, e.g.
     /// [`ACCEPT_METADATA_LIST`] to list `PartialObjectMetadata`.
     pub async fn request_accept(
@@ -1026,11 +1051,11 @@ impl HyperApiClient {
         .await
     }
 
-    /// [`request_with_content_type`], but with the request timeout as an explicit
-    /// parameter rather than the hardcoded [`REQUEST_TIMEOUT`]. This lets tests
-    /// exercise the timeout path (a hung apiserver) in milliseconds instead of
-    /// waiting out the real 30s budget.
-    async fn request_with_content_type_timeout(
+    /// [`Self::request_with_content_type`] and [`Self::request_accept`]
+    /// combined, with the request timeout as an explicit parameter rather than
+    /// the default [`REQUEST_TIMEOUT`]. A timeout evicts the request's
+    /// connection from the pool (see [`Self::request_with_timeout`]).
+    pub async fn request_with_content_type_timeout(
         &self,
         method: Method,
         path: &str,
@@ -1039,10 +1064,11 @@ impl HyperApiClient {
         accept: &str,
         request_timeout: std::time::Duration,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
-        let call = Box::pin(async move {
+        let evict = h2conn::Evict::default();
+        let call = Box::pin(async {
             use http_body_util::BodyExt;
             let sent = self
-                .send(&method, path, accept, content_type, body.as_deref())
+                .send(&method, path, accept, content_type, body.as_deref(), &evict)
                 .await?;
             let text = String::from_utf8_lossy(
                 &sent.body.collect().await.context("read body")?.to_bytes(),
@@ -1054,9 +1080,15 @@ impl HyperApiClient {
             anyhow::Ok((sent.status, text))
         });
 
-        tokio::time::timeout(request_timeout, call)
-            .await
-            .with_context(|| format!("request to {path} timed out after {request_timeout:?}"))?
+        match tokio::time::timeout(request_timeout, call).await {
+            Ok(r) => r,
+            Err(_) => {
+                evict.evict();
+                Err(anyhow::anyhow!(
+                    "request to {path} timed out after {request_timeout:?}"
+                ))
+            }
+        }
     }
 
     /// Stream newline-delimited JSON events from a watch endpoint.
@@ -1083,13 +1115,25 @@ impl HyperApiClient {
         accept: &str,
         on_event: impl FnMut(Value),
     ) -> anyhow::Result<()> {
+        self.watch_stream_setup_timeout(path, accept, REQUEST_TIMEOUT, on_event)
+            .await
+    }
+
+    async fn watch_stream_setup_timeout(
+        &self,
+        path: &str,
+        accept: &str,
+        setup_timeout: std::time::Duration,
+        on_event: impl FnMut(Value),
+    ) -> anyhow::Result<()> {
         // Connecting and sending the initial watch request is not long-lived,
         // so it gets the same bounded treatment as a normal request. Only the
         // frame-read loop below — the watch itself — is allowed to run
         // indefinitely, guarded instead by the per-frame idle timeout.
-        let setup = Box::pin(async move {
+        let evict = h2conn::Evict::default();
+        let setup = Box::pin(async {
             let sent = self
-                .send(&Method::GET, path, accept, ACCEPT_JSON, None)
+                .send(&Method::GET, path, accept, ACCEPT_JSON, None, &evict)
                 .await?;
             if !sent.status.is_success() {
                 anyhow::bail!("watch returned HTTP {}", sent.status);
@@ -1097,11 +1141,13 @@ impl HyperApiClient {
             anyhow::Ok(sent)
         });
 
-        let sent = tokio::time::timeout(REQUEST_TIMEOUT, setup)
-            .await
-            .with_context(|| {
-                format!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}")
-            })??;
+        let sent = match tokio::time::timeout(setup_timeout, setup).await {
+            Ok(r) => r?,
+            Err(_) => {
+                evict.evict();
+                anyhow::bail!("watch connect to {path} timed out after {setup_timeout:?}");
+            }
+        };
         let generation = sent.generation;
 
         // A watch can outlive the TLS material it was opened with, and would

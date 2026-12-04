@@ -23,6 +23,12 @@ struct Server {
     /// The next connection completes the TLS and h2 handshake and is then
     /// never read again, as a peer that vanished without closing the socket.
     stall_next: Arc<AtomicBool>,
+    /// Bump to blackhole every connection open now: the socket stays open but
+    /// is never read again, so requests and PINGs on it go unanswered. Later
+    /// connections are served.
+    freeze: tokio::sync::watch::Sender<u64>,
+    /// Connections the client closed (the server saw end of connection).
+    closed: Arc<AtomicUsize>,
     /// The next connection speaks raw frames: it answers the first request
     /// and sends GOAWAY(last-stream-id = 1, NO_ERROR) on the second, which
     /// h2's own server cannot be made to do deterministically.
@@ -63,6 +69,8 @@ impl Server {
             seen: Arc::default(),
             kill: tokio::sync::watch::channel(0).0,
             stall_next: Arc::default(),
+            freeze: tokio::sync::watch::channel(0).0,
+            closed: Arc::default(),
             goaway_below_next: Arc::default(),
             goaway_below_hits: Arc::default(),
             protocol_error: Arc::default(),
@@ -78,6 +86,8 @@ impl Server {
             release: s.release.clone(),
         });
         let protocol_error = s.protocol_error.clone();
+        let freeze = s.freeze.clone();
+        let closed = s.closed.clone();
         let (accepts, kill, drain, stall, goaway_below, hits, acceptor) = (
             s.accepts.clone(),
             s.kill.clone(),
@@ -94,6 +104,8 @@ impl Server {
                 let acceptor = acceptor.lock().unwrap().clone();
                 let (shared, mut kill, mut drain) =
                     (shared.clone(), kill.subscribe(), drain.subscribe());
+                let mut freeze = freeze.subscribe();
+                let closed = closed.clone();
                 let stall = stall.swap(false, Ordering::SeqCst);
                 let raw = goaway_below.swap(false, Ordering::SeqCst);
                 let hits = hits.clone();
@@ -116,9 +128,13 @@ impl Server {
                     loop {
                         tokio::select! {
                             next = conn.accept() => {
-                                let Some(Ok((req, respond))) = next else { return };
+                                let Some(Ok((req, respond))) = next else {
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                };
                                 tokio::spawn(handle(req, respond, shared.clone()));
                             }
+                            _ = freeze.changed() => return std::future::pending().await,
                             _ = kill.changed() => {
                                 conn.abrupt_shutdown(h2::Reason::INTERNAL_ERROR);
                                 std::future::poll_fn(|cx| conn.poll_closed(cx)).await.ok();
@@ -389,6 +405,126 @@ async fn unresponsive_connection_is_closed_by_keepalive_and_replaced() {
         2,
         "the dead connection must not be reused"
     );
+}
+
+/// A request that times out on a blackholed connection must not leave it in
+/// the pool: the retry would queue on it until keepalive (30s interval, 10s
+/// timeout by default) notices. Keepalive stays at its long default here, so
+/// only the timeout can have evicted the connection.
+#[tokio::test]
+async fn timed_out_request_evicts_its_connection_and_the_retry_dials_fresh() {
+    let w = world("h2-evict");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-evict");
+    get_ok(&client).await;
+    assert_eq!(server.accepts(), 1);
+    server.freeze.send_modify(|v| *v += 1);
+
+    let timeout = Duration::from_millis(300);
+    let call = |c: Arc<HyperApiClient>| async move {
+        c.request_with_content_type_timeout(
+            Method::GET,
+            "/healthz",
+            None,
+            "application/json",
+            ACCEPT_JSON,
+            timeout,
+        )
+        .await
+    };
+    let r = call(client.clone()).await;
+    assert!(r.is_err(), "request on a blackholed connection: {r:?}");
+
+    let started = std::time::Instant::now();
+    let (status, body) = call(client.clone()).await.expect("the retry dials fresh");
+    assert!(status.is_success() && body == "ok", "{status} {body}");
+    assert!(
+        started.elapsed() < timeout + Duration::from_secs(1),
+        "the retry took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.accepts(), 2, "the retry must use a new connection");
+}
+
+/// The caller-chosen timeout evicts exactly as the default one does, which a
+/// caller's own `tokio::time::timeout` around the call cannot.
+#[tokio::test]
+async fn caller_timeout_evicts_and_the_retry_dials_fresh() {
+    let w = world("h2-evict-pub");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-evict-pub");
+    get_ok(&client).await;
+    server.freeze.send_modify(|v| *v += 1);
+
+    let t = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let r = client
+        .request_with_timeout(Method::GET, "/healthz", None, t)
+        .await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(started.elapsed() < t + Duration::from_secs(1));
+
+    let started = std::time::Instant::now();
+    let (status, body) = client
+        .request_with_timeout(Method::GET, "/healthz", None, t)
+        .await
+        .expect("the retry dials fresh");
+    assert!(status.is_success() && body == "ok", "{status} {body}");
+    assert!(started.elapsed() < t + Duration::from_secs(1));
+    assert_eq!(server.accepts(), 2);
+}
+
+/// A watch whose setup times out evicts its connection too.
+#[tokio::test]
+async fn watch_setup_timeout_evicts_its_connection() {
+    let w = world("h2-evict-watch");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-evict-watch");
+    get_ok(&client).await;
+    server.freeze.send_modify(|v| *v += 1);
+
+    let r = client
+        .watch_stream_setup_timeout(
+            "/api/v1/configmaps?watch=true",
+            ACCEPT_JSON,
+            Duration::from_millis(300),
+            |_| {},
+        )
+        .await;
+    assert!(r.is_err(), "{r:?}");
+    let t = Duration::from_millis(300);
+    client
+        .request_with_timeout(Method::GET, "/healthz", None, t)
+        .await
+        .expect("the next request dials fresh");
+    assert_eq!(server.accepts(), 2);
+}
+
+/// Eviction leaves streams already open on the connection running, and the
+/// connection closes once the last of them ends.
+#[tokio::test]
+async fn evicted_connection_keeps_open_streams_and_closes_after_them() {
+    let w = world("h2-evict-close");
+    let server = Server::start(&w, 200).await;
+    let client = client_for(&w, server.port, "h2-evict-close");
+    let events = Arc::new(AtomicUsize::new(0));
+    let watch = spawn_watches(&client, 1, &events).pop().unwrap();
+    wait_for("watch event", || events.load(Ordering::SeqCst) == 1).await;
+
+    let r = client
+        .request_with_timeout(Method::GET, "/slow", None, Duration::from_millis(300))
+        .await;
+    assert!(r.is_err(), "{r:?}");
+    get_ok(&client).await;
+    assert_eq!(server.accepts(), 2, "the evicted connection is not reused");
+    assert!(!watch.is_finished(), "the open watch must keep running");
+    assert_eq!(server.closed.load(Ordering::SeqCst), 0);
+
+    watch.abort();
+    wait_for("evicted connection closed", || {
+        server.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
 }
 
 /// The h2 connection outlives a CA / client-cert rotation unless told
@@ -744,7 +880,14 @@ async fn unread_large_response_does_not_starve_keepalive() {
     );
     client.h2_keepalive = (Duration::from_millis(30), Duration::from_millis(300));
     let held = client
-        .send(&Method::GET, "/big", ACCEPT_JSON, "", None)
+        .send(
+            &Method::GET,
+            "/big",
+            ACCEPT_JSON,
+            "",
+            None,
+            &h2conn::Evict::default(),
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
