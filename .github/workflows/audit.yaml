@@ -24,6 +24,6 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: cargo-audit@0.22.2
+          tool: cargo-audit@0.23.0
       - name: Audit Cargo.lock
         run: cargo audit --deny warnings
