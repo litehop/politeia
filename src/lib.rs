@@ -664,8 +664,11 @@ struct Sent {
 /// A fully buffered response: status, headers and body.
 #[derive(Debug, Clone)]
 pub struct ApiResponse {
+    /// HTTP status code.
     pub status: hyper::StatusCode,
+    /// Response headers, e.g. `Retry-After`.
     pub headers: hyper::HeaderMap,
+    /// Body, lossily decoded as UTF-8.
     pub body: String,
 }
 
@@ -909,10 +912,11 @@ impl HyperApiClient {
                         Err(e) => return Err(anyhow::Error::new(e).context("send request")),
                     };
                     let generation = conn.generation;
+                    let (parts, body) = resp.into_parts();
                     return Ok(Sent {
-                        status: resp.status(),
-                        headers: resp.headers().clone(),
-                        body: RespBody::H1(resp.into_body()),
+                        status: parts.status,
+                        headers: parts.headers,
+                        body: RespBody::H1(body),
                         conn: Some(conn),
                         generation,
                     });
