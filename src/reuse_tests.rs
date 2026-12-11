@@ -16,6 +16,8 @@ pub(crate) enum Mode {
     /// without answering, as a server that closed the socket while the
     /// client's next request was in flight.
     DropSecond,
+    /// Answer every request with `429` and `Retry-After: 7`.
+    Throttled,
 }
 
 #[derive(Default)]
@@ -78,7 +80,13 @@ pub(crate) async fn serve_with(
                         return;
                     }
                     let _ = tls
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .write_all(
+                            if mode == Mode::Throttled {
+                                &b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 2\r\n\r\nno"[..]
+                            } else {
+                                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..]
+                            },
+                        )
                         .await;
                     served += 1;
                     if mode == Mode::CloseIdle {
@@ -239,4 +247,31 @@ async fn rotation_on_disk_drops_pooled_connection_and_reconnects_with_new_materi
         2,
         "the new-generation connection is pooled again"
     );
+}
+
+/// The KCM backs off on 429 by the server's `Retry-After`; if the header is
+/// dropped it can only hammer the apiserver at its own cadence.
+#[tokio::test]
+async fn request_response_exposes_headers_and_legacy_methods_agree() {
+    let w = world("resp-headers");
+    let (port, _) = serve(&w, Mode::Throttled).await;
+    let c = client_for(&w, port, "resp-headers");
+
+    let r = c
+        .request_response(
+            Method::GET,
+            "/healthz",
+            None,
+            "application/json",
+            ACCEPT_JSON,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, hyper::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.headers.get("retry-after").unwrap(), "7");
+    assert_eq!(r.body, "no");
+
+    let (status, body) = c.request(Method::GET, "/healthz", None).await.unwrap();
+    assert_eq!((status, body.as_str()), (r.status, r.body.as_str()));
 }
