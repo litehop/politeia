@@ -655,9 +655,21 @@ impl hyper::body::Body for RespBody {
 /// body is read.
 struct Sent {
     status: hyper::StatusCode,
+    headers: hyper::HeaderMap,
     body: RespBody,
     conn: Option<Conn>,
     generation: u64,
+}
+
+/// A fully buffered response: status, headers and body.
+#[derive(Debug, Clone)]
+pub struct ApiResponse {
+    /// HTTP status code.
+    pub status: hyper::StatusCode,
+    /// Response headers, e.g. `Retry-After`.
+    pub headers: hyper::HeaderMap,
+    /// Body, lossily decoded as UTF-8.
+    pub body: String,
 }
 
 pub const ACCEPT_JSON: &str = "application/json";
@@ -860,6 +872,7 @@ impl HyperApiClient {
                         Ok((parts, body)) => {
                             return Ok(Sent {
                                 status: parts.status,
+                                headers: parts.headers,
                                 body: RespBody::H2(body),
                                 conn: None,
                                 generation,
@@ -899,9 +912,11 @@ impl HyperApiClient {
                         Err(e) => return Err(anyhow::Error::new(e).context("send request")),
                     };
                     let generation = conn.generation;
+                    let (parts, body) = resp.into_parts();
                     return Ok(Sent {
-                        status: resp.status(),
-                        body: RespBody::H1(resp.into_body()),
+                        status: parts.status,
+                        headers: parts.headers,
+                        body: RespBody::H1(body),
                         conn: Some(conn),
                         generation,
                     });
@@ -1064,6 +1079,23 @@ impl HyperApiClient {
         accept: &str,
         request_timeout: std::time::Duration,
     ) -> anyhow::Result<(hyper::StatusCode, String)> {
+        let r = self
+            .request_response(method, path, body, content_type, accept, request_timeout)
+            .await?;
+        Ok((r.status, r.body))
+    }
+
+    /// Like [`Self::request_with_content_type_timeout`], but also returns the
+    /// response headers (e.g. `Retry-After` on a 429).
+    pub async fn request_response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        content_type: &str,
+        accept: &str,
+        request_timeout: std::time::Duration,
+    ) -> anyhow::Result<ApiResponse> {
         let evict = h2conn::Evict::default();
         let call = Box::pin(async {
             use http_body_util::BodyExt;
@@ -1077,7 +1109,11 @@ impl HyperApiClient {
             if let Some(conn) = sent.conn {
                 self.put_idle(conn);
             }
-            anyhow::Ok((sent.status, text))
+            anyhow::Ok(ApiResponse {
+                status: sent.status,
+                headers: sent.headers,
+                body: text,
+            })
         });
 
         match tokio::time::timeout(request_timeout, call).await {
